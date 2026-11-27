@@ -1249,7 +1249,8 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llama_model & model, const llm_
                 LLM_FFN_SILU, hparams.expert_weights_norm,
                 hparams.expert_weights_scale,
                 (llama_expert_gating_func_type) hparams.expert_gating_func,
-                il);
+                il, nullptr, nullptr,
+                layer.ffn_up_exps_s, layer.ffn_gate_exps_s, layer.ffn_down_exps_s);
         cb(moe_out, "ffn_moe_out", il);
 
         ggml_tensor * ffn_shexp = build_ffn(cur,
@@ -1489,7 +1490,8 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
                 LLM_FFN_SILU, hparams.expert_weights_norm,
                 hparams.expert_weights_scale,
                 (llama_expert_gating_func_type) hparams.expert_gating_func,
-                il);
+                il, nullptr, nullptr,
+                layer.ffn_up_exps_s, layer.ffn_gate_exps_s, layer.ffn_down_exps_s);
         cb(moe_out, "ffn_moe_out", il);
 
         ggml_tensor * ffn_shexp = build_ffn(cur,
