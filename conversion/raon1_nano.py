@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 
 from .base import LazyTorchTensor, ModelBase, TextModel, gguf, logger
-from .raon import Raon1Model
+from .raon_base import Raon1Model
 
 
 @ModelBase.register("Raon1NanoForCausalLM")
