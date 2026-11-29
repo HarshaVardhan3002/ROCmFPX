@@ -12,7 +12,7 @@
 // through the 4 layers of its weight group
 
 // one weight group: causal self-attention + GELU FFN (pre-norm), then the cross-attention constant
-ggml_tensor * clip_graph_maya2_gen::depth_trunk(ggml_tensor * x, int group) const {
+ggml_tensor * mtmd_graph_maya2_gen::depth_trunk(ggml_tensor * x, int group) const {
     const auto & depth = model.depth;
     const int64_t dim  = x->ne[0];
     const int64_t T    = x->ne[1];
@@ -35,8 +35,10 @@ ggml_tensor * clip_graph_maya2_gen::depth_trunk(ggml_tensor * x, int group) cons
 
         // no positional encoding, the slot is in the input embedding
         ggml_tensor * kq = ggml_mul_mat(ctx0, k, q); // [T_k, T_q, nh]
-        kq = ggml_diag_mask_inf(ctx0, kq, 0);
-        kq = ggml_soft_max_ext(ctx0, kq, nullptr, 1.0f / sqrtf((float) depth_d_head), 0.0f);
+        // causal: key i0 is kept for query i1 when i0 <= i1 (0 = keep, -inf = masked)
+        ggml_tensor * ones = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kq->ne[0], kq->ne[1]), 1.0f);
+        ggml_tensor * kq_mask = ggml_log(ctx0, ggml_tri(ctx0, ones, GGML_TRI_TYPE_LOWER_DIAG));
+        kq = ggml_soft_max_ext(ctx0, kq, kq_mask, 1.0f / sqrtf((float) depth_d_head), 0.0f);
 
         ggml_tensor * vt  = ggml_cont(ctx0, ggml_permute(ctx0, v, 1, 2, 0, 3)); // [T_k, d_head, nh]
         ggml_tensor * kqv = ggml_mul_mat(ctx0, vt, kq);                         // [d_head, T_q, nh]
@@ -56,25 +58,29 @@ ggml_tensor * clip_graph_maya2_gen::depth_trunk(ggml_tensor * x, int group) cons
     return x;
 }
 
-ggml_cgraph * clip_graph_maya2_gen::build() {
+ggml_cgraph * mtmd_graph_maya2_gen::build() {
     const auto & depth = model.depth;
     const int64_t dim   = depth.in_proj_w->ne[1];
     const int64_t vocab = depth.head_w->ne[1];
     const int64_t rank  = depth.code_lo_w->ne[0];
 
-    if (gen_process == CLIP_GEN_PROCESS_GEN_WAV) {
+    if (gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_WAV) {
         // [n_frames, 32] group-major codes -> PCM
         ggml_tensor * inp_codes = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_frames, n_level + 1);
         ggml_set_name(inp_codes, "inp_codes");
         ggml_set_input(inp_codes);
 
         // split RVQ: semantic codebook + 31 acoustic ones, each with its output projection
-        clip_graph_qwen3tts_gen::code2wav c2w(*this);
+        mtmd_graph_qwen3tts_gen::code2wav c2w(*this);
         ggml_tensor * cur = c2w.quant_decode(inp_codes);
 
         // hf mimi keeps q/k in the rotate_half layout and uses the exact gelu
-        clip_graph_pockettts_seanet seanet(*this);
-        cur = seanet.mimi_decode(cur, GGML_ROPE_TYPE_NEOX, FFN_GELU_ERF);
+        mtmd_graph_pockettts_seanet seanet(*this);
+        seanet.state_inputs(list_pockettts_state_slots(hparams, model));
+        cur = seanet.mimi_decode(cur, n_head, eps, GGML_ROPE_TYPE_NEOX, FFN_GELU_ERF);
+        seanet.state_outputs(gf);
+        cur = ggml_reshape_1d(ctx0, cur, cur->ne[0]);
+        cur = ggml_clamp(ctx0, cur, -1.0f, 1.0f);
         ggml_set_name(cur, "out_audio");
         ggml_set_output(cur);
         ggml_build_forward_expand(gf, cur);
@@ -114,7 +120,7 @@ ggml_cgraph * clip_graph_maya2_gen::build() {
     ggml_tensor * x = build_mm(depth.in_proj_w, h_state);
     x = ggml_add(ctx0, x, level_embd(0));
 
-    clip_graph_qwen3tts_gen::code_gen sampler(*this, top_k, 1.0f);
+    mtmd_graph_qwen3tts_gen::code_gen sampler(*this, top_k, 1.0f);
 
     std::vector<ggml_tensor *> codes = { code0 };
     ggml_tensor * all_logits = nullptr;
@@ -169,7 +175,7 @@ ggml_cgraph * clip_graph_maya2_gen::build() {
     embd = ggml_mul(ctx0, embd, model.gen_audio_embd_norm_w);
     cb(embd, "gen_embd", -1);
 
-    // out embd goes last, clip_encode() reads it back via ggml_graph_node(gf, -1)
+    // out embd goes last, encode() reads it back via ggml_graph_node(gf, -1)
     ggml_build_forward_expand(gf, embd);
 
     return gf;

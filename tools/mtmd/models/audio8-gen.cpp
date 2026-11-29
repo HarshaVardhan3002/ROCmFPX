@@ -16,7 +16,7 @@ static constexpr float audio8_fast_rope_theta = 1000000.0f;
 
 // fast AR: llama style layers, rope on interleaved pairs, GQA, no bias
 // x: [dim, T]. returns [dim, T]
-ggml_tensor * clip_graph_audio8_gen::fast_forward(ggml_tensor * x) const {
+ggml_tensor * mtmd_graph_audio8_gen::fast_forward(ggml_tensor * x) const {
     const int     n_head    = hparams.n_head;
     const int     n_head_kv = hparams.n_head_kv;
     const int64_t T         = x->ne[1];
@@ -44,8 +44,10 @@ ggml_tensor * clip_graph_audio8_gen::fast_forward(ggml_tensor * x) const {
 
         // mul_mat broadcasts kv head h / (n_head / n_head_kv), same as repeat_interleave
         ggml_tensor * kq = ggml_mul_mat(ctx0, k, q); // [T_k, T_q, n_head]
-        kq = ggml_diag_mask_inf(ctx0, kq, 0);
-        kq = ggml_soft_max_ext(ctx0, kq, nullptr, 1.0f / sqrtf((float) d_head), 0.0f);
+        // causal: key i0 is kept for query i1 when i0 <= i1 (0 = keep, -inf = masked)
+        ggml_tensor * ones = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kq->ne[0], kq->ne[1]), 1.0f);
+        ggml_tensor * kq_mask = ggml_log(ctx0, ggml_tri(ctx0, ones, GGML_TRI_TYPE_LOWER_DIAG));
+        kq = ggml_soft_max_ext(ctx0, kq, kq_mask, 1.0f / sqrtf((float) d_head), 0.0f);
 
         ggml_tensor * vt  = ggml_cont(ctx0, ggml_permute(ctx0, v, 1, 2, 0, 3)); // [T_k, d_head, n_head_kv]
         ggml_tensor * kqv = ggml_mul_mat(ctx0, vt, kq);                         // [d_head, T_q, n_head]
@@ -68,7 +70,7 @@ ggml_tensor * clip_graph_audio8_gen::fast_forward(ggml_tensor * x) const {
 // sort desc, drop where cumsum(softmax(all logits)) > top_p or rank >= top_k (never rank 0),
 // then divide by the temperature and draw where the cdf crosses inp_rand
 // logits: [vocab]. returns the vocab id [1] I32
-ggml_tensor * clip_graph_audio8_gen::sample(ggml_tensor * logits, ggml_tensor * inp_rand) const {
+ggml_tensor * mtmd_graph_audio8_gen::sample(ggml_tensor * logits, ggml_tensor * inp_rand) const {
     const int64_t n_vocab = logits->ne[0];
     const int64_t k       = top_k > 0 && top_k < n_vocab ? top_k : n_vocab;
 
@@ -114,7 +116,7 @@ ggml_tensor * clip_graph_audio8_gen::sample(ggml_tensor * logits, ggml_tensor * 
 
 // arktts codec decoder: RVQ decode -> window transformer -> 2x (ConvTranspose1d + ConvNeXt) -> DAC -> tanh
 // inp_codes: [n_frames, 10] I32, already clamped to each codebook. returns [n_frames * 2048] F32
-ggml_tensor * clip_graph_audio8_gen::wav_decode(clip_graph_qwen3tts_gen::code2wav & c2w, ggml_tensor * inp_codes) const {
+ggml_tensor * mtmd_graph_audio8_gen::wav_decode(mtmd_graph_qwen3tts_gen::code2wav & c2w, ggml_tensor * inp_codes) const {
     const auto &  w = model.c2w;
     const int64_t T = inp_codes->ne[0];
 
@@ -177,7 +179,7 @@ ggml_tensor * clip_graph_audio8_gen::wav_decode(clip_graph_qwen3tts_gen::code2wa
 
 // persisted state of the codec decoder: rope position, K/V window per transformer layer,
 // left context / tail per stateful conv. same slots as code2wav minus pre_conv
-std::vector<c2w_state_slot> list_audio8_state_slots(const clip_hparams & hparams, const clip_model & model) {
+std::vector<c2w_state_slot> list_audio8_state_slots(const mtmd_hparams & hparams, const mtmd_model & model) {
     const auto & w = model.c2w;
     std::vector<c2w_state_slot> slots;
 
@@ -220,13 +222,13 @@ std::vector<c2w_state_slot> list_audio8_state_slots(const clip_hparams & hparams
     return slots;
 }
 
-ggml_cgraph * clip_graph_audio8_gen::build() {
-    if (gen_process == CLIP_GEN_PROCESS_GEN_WAV) {
+ggml_cgraph * mtmd_graph_audio8_gen::build() {
+    if (gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_WAV) {
         ggml_tensor * inp_codes = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_frames, n_q);
         ggml_set_name(inp_codes, "inp_codes");
         ggml_set_input(inp_codes);
 
-        clip_graph_qwen3tts_gen::code2wav c2w(*this);
+        mtmd_graph_qwen3tts_gen::code2wav c2w(*this);
         for (const auto & slot : list_audio8_state_slots(hparams, model)) {
             ggml_tensor * t = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, slot.ne0, slot.ne1);
             ggml_set_name(t, ("state_in_" + slot.name).c_str());
@@ -316,7 +318,7 @@ ggml_cgraph * clip_graph_audio8_gen::build() {
     }
     cb(embd, "gen_embd", -1);
 
-    // out embd goes last, clip_encode() reads it back via ggml_graph_node(gf, -1)
+    // out embd goes last, encode() reads it back via ggml_graph_node(gf, -1)
     ggml_build_forward_expand(gf, embd);
 
     return gf;

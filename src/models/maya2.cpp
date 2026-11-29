@@ -44,10 +44,10 @@ std::unique_ptr<llm_graph_context> llama_model_maya2::build_arch_graph(const llm
 
 llama_model_maya2::graph::graph(const llama_model & model, const llm_graph_params & params)
         : llama_model_qwen3::graph(params, no_build{}) {
-    ggml_tensor * cur = build_backbone(model);
+    ggml_tensor * cur = build_backbone();
 
     // cb0 head, logit i is codebook 0 code i (the last row is AEOS)
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    cur = build_lora_mm(model.output, cur);
 
     // the logits must have n_vocab entries, pad the text part with -inf
     const int64_t n_vocab = model.tok_embd->ne[1];

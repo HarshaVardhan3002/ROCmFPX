@@ -337,13 +337,13 @@ ggml_tensor * llama_model_kolibri1::graph::build_attn_sparse(
 
     const int64_t n_attended = hparams.indexer_top_k + KOLIBRI_N_SINK + KOLIBRI_N_RECENT;
 
-    ggml_tensor * cur = build_attn_mha(q_cur, k, v, nullptr, kq_mask, nullptr, nullptr, n_attended, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q_cur, k, v, nullptr, kq_mask, nullptr, nullptr, nullptr, n_attended, kq_scale, il);
     cb(cur, "kqv_out", il);
 
-    return build_lora_mm(mk.layers[il].wo, cur, mk.layers[il].wo_s);
+    return build_lora_mm(mk.layers[il].wo, cur);
 }
 
-llama_model_kolibri1::graph::graph(const llama_model & model, const llm_graph_params & params)
+llama_model_kolibri1::graph::graph(const llm_graph_params & params)
     : llm_graph_context(params), mk(static_cast<const llama_model_kolibri1 &>(model)) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
@@ -423,7 +423,7 @@ llama_model_kolibri1::graph::graph(const llama_model & model, const llm_graph_pa
             Kcur = build_rope(Kcur, inp_pos, il);
             cb(Kcur, "Kcur_rope", il);
         } else {
-            Qcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.wq, cur, layer.wq_s), n_embd_head, n_head, n_tokens);
+            Qcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.wq, cur), n_embd_head, n_head, n_tokens);
         }
 
         Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
@@ -436,7 +436,7 @@ llama_model_kolibri1::graph::graph(const llama_model & model, const llm_graph_pa
             cur = build_attn_sparse(inp_attn, inp_sparse, Qcur, Kcur, Vcur, pool, kq_scale, il);
         } else {
             cur = build_attn(inp_attn,
-                    layer.wo, NULL, layer.wo_s,
+                    layer.wo, NULL,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
         }
         cb(cur, "attn_out", il);
@@ -457,9 +457,9 @@ llama_model_kolibri1::graph::graph(const llama_model & model, const llm_graph_pa
 
         if ((uint32_t) il < hparams.n_layer_dense_lead) {
             cur = build_ffn(cur,
-                    layer.ffn_up,   nullptr, layer.ffn_up_s,
-                    layer.ffn_gate, nullptr, layer.ffn_gate_s,
-                    layer.ffn_down, nullptr, layer.ffn_down_s, nullptr,
+                    layer.ffn_up,   nullptr,
+                    layer.ffn_gate, nullptr,
+                    layer.ffn_down, nullptr, nullptr,
                     LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(cur, "ffn_out", il);
         } else {
@@ -484,13 +484,13 @@ llama_model_kolibri1::graph::graph(const llama_model & model, const llm_graph_pa
                     (llama_expert_gating_func_type) hparams.expert_gating_func,
                     il,
                     logits,
-                    nullptr, layer.ffn_up_exps_s, layer.ffn_gate_exps_s, layer.ffn_down_exps_s, selected);
+                    nullptr, selected);
             cb(moe_out, "ffn_moe_out", il);
 
             ggml_tensor * shared = build_ffn(cur,
-                    layer.ffn_up_shexp,   nullptr, layer.ffn_up_shexp_s,
-                    layer.ffn_gate_shexp, nullptr, layer.ffn_gate_shexp_s,
-                    layer.ffn_down_shexp, nullptr, layer.ffn_down_shexp_s, nullptr,
+                    layer.ffn_up_shexp,   nullptr,
+                    layer.ffn_gate_shexp, nullptr,
+                    layer.ffn_down_shexp, nullptr, nullptr,
                     LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(shared, "ffn_shexp_out", il);
 
@@ -508,11 +508,11 @@ llama_model_kolibri1::graph::graph(const llama_model & model, const llm_graph_pa
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
 
 std::unique_ptr<llm_graph_context> llama_model_kolibri1::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(*this, params);
+    return std::make_unique<graph>(params);
 }
