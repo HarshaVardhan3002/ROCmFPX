@@ -143,7 +143,6 @@ ggml_tensor * llama_model_clover_moe::graph::build_clover_l2_norm(ggml_tensor * 
 ggml_tensor * llama_model_clover_moe::graph::build_clover(
         llm_graph_input_rs * inp,
                ggml_tensor * qkv,
-               ggml_tensor * gate,
                        int   il) {
     const int64_t nseq     = ubatch.n_seqs;
     const auto &  layer    = model.layers[il];
@@ -193,9 +192,10 @@ ggml_tensor * llama_model_clover_moe::graph::build_clover(
     local_weights = build_bf16_round(ggml_cont(ctx0, local_weights));
     auto * local          = ggml_mul_mat(ctx0, ggml_cast(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, v)), GGML_TYPE_BF16), local_weights);
     auto * history_weight = ggml_view_4d(ctx0, probs, 1, width, nv, nseq, probs->nb[1], probs->nb[2], probs->nb[3], width * probs->nb[0]);
-    auto * decay          = ggml_cont(ctx0, ggml_permute(ctx0, gate, 0, 2, 1, 3));
-    decay = ggml_scale(ctx0, ggml_exp(ctx0, decay), 1.0f / std::sqrt(float(dk)));
-    remembered = ggml_mul(ctx0, remembered, ggml_mul(ctx0, decay, history_weight));
+    // history value = clean-state readout with the 1/sqrt(dk) query scale, no gate decay
+    // (reference fix d7fc9c15, 2026-11-24)
+    remembered = ggml_scale(ctx0, remembered, 1.0f / std::sqrt(float(dk)));
+    remembered = ggml_mul(ctx0, remembered, ggml_cont(ctx0, history_weight));
     auto * output = build_bf16_round(ggml_add(ctx0, remembered, local));
     output = ggml_cont(ctx0, ggml_permute(ctx0, output, 0, 2, 1, 3));
     cb(output, "clover", il);
@@ -478,7 +478,7 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn_linear(
 
     ggml_tensor * output;
     if (!cparams.causal_attn) {
-        output = build_clover(inp, qkv_mixed, gate, il);
+        output = build_clover(inp, qkv_mixed, il);
     } else {
         ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
 
