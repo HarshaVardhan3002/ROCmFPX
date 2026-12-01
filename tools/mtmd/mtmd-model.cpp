@@ -1279,6 +1279,9 @@ struct mtmd_model_loader {
                         // unlimited-ocr shares the v1 projector but tiles up to 32
                         get_u32(KEY_PREPROC_MIN_TILES, hparams.preproc_min_tiles, false);
                         get_u32(KEY_PREPROC_MAX_TILES, hparams.preproc_max_tiles, false);
+                        // unlimited-svg: one larger global view (2048), no tiles (max_tiles = 0)
+                        get_u32(KEY_PREPROC_IMAGE_SIZE, hparams.image_size, false);
+                        hparams.warmup_image_size = hparams.image_size;
                         GGML_ASSERT(hparams.preproc_min_tiles >= 0
                                     && hparams.preproc_min_tiles <= hparams.preproc_max_tiles
                                     && hparams.preproc_max_tiles <= 256);
