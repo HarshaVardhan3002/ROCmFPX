@@ -237,6 +237,8 @@ struct tensor_metadata {
     bool            add_scale = false; // write "<name>.scale" (see rocmfpx_tensor_scale_*)
     int             fold_scale = -1;   // index of an existing "<name>.scale" that is folded into this weight
     bool            write_ones = false; // this is such a folded ".scale": write 1.0 instead of the stored values
+    bool            fold_ts = false;    // folded weight that also gets a power-of-two scale, kept in its ".scale"
+    std::vector<float> scale_out;       // folded ".scale": values written instead of 1.0 (set by its weight)
 };
 
 //
@@ -1848,6 +1850,16 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 if (s->type == GGML_TYPE_F32 && ggml_nelements(s) == tensor->ne[2]) {
                     metadata[i].fold_scale = it_s->second;
                     metadata[it_s->second].write_ones = true;
+                    // the folded ".scale" carries the power-of-two scale when it is written after its weight
+                    if (rocmfpx_scale && rocmfpx_tensor_scale_supported(metadata[i].name, model->arch) &&
+                            ml.get_tensor_meta((base + "bias").c_str()) == nullptr) {
+                        if ((size_t) it_s->second > i) {
+                            metadata[i].fold_ts = true;
+                        } else {
+                            LLAMA_LOG_WARN("%s: %s comes before its weight, no power-of-two scale for %s\n",
+                                    __func__, (base + "scale").c_str(), metadata[i].name.c_str());
+                        }
+                    }
                 }
             }
         }
@@ -1932,7 +1944,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
     for (size_t i = 0; i < tensors.size(); ++i) {
         const auto & weight = *tensors[i];
-        const auto & tm = metadata[i];
+        auto & tm = metadata[i];
         ggml_tensor * tensor = weight.tensor;
 
         if (!params->dry_run && (weight.idx != cur_split && params->keep_split)) {
@@ -1989,9 +2001,14 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             if (!quantize && tm.write_ones) {
                 // folded into its weight (see fold_scale)
                 new_size = tensor_size;
-                LLAMA_LOG_INFO("size = %8.3f MiB, folded into the weight\n", tensor_size/1024.0/1024.0);
-                const std::vector<float> ones(ggml_nelements(tensor), 1.0f);
-                fout.write((const char *) ones.data(), tensor_size);
+                LLAMA_LOG_INFO("size = %8.3f MiB, folded into the weight%s\n", tensor_size/1024.0/1024.0,
+                        tm.scale_out.empty() ? "" : ", power-of-two scale");
+                std::vector<float> out(ggml_nelements(tensor), 1.0f);
+                if (!tm.scale_out.empty()) {
+                    GGML_ASSERT(tm.scale_out.size() == out.size());
+                    out = tm.scale_out;
+                }
+                fout.write((const char *) out.data(), tensor_size);
             } else if (!quantize) {
                 new_size = tensor_size;
                 LLAMA_LOG_INFO("size = %8.3f MiB\n", tensor_size/1024.0/1024.0);
@@ -2099,7 +2116,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 };
 
                 // power-of-two exponent per expert, from a first pass over the rows
-                if (tm.add_scale) {
+                if (tm.add_scale || tm.fold_ts) {
                     std::vector<rocmfpx_block_hist> hist(tensor->ne[2]);
                     for (int64_t ir = 0; ir < nrows_total; ir += nrows_slab) {
                         const int64_t nrows_cur = std::min(nrows_slab, nrows_total - ir);
@@ -2122,7 +2139,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     const int64_t nelements_cur = nrows_cur * n_per_row;
 
                     const float * f32_data = load_f32(ir, nrows_cur);
-                    if (tm.add_scale) {
+                    if (tm.add_scale || tm.fold_ts) {
                         float * x = (float *) f32_conv_buf.data();
                         for (int64_t r = 0; r < nrows_cur; ++r) {
                             const int k = scale_exp[(ir + r)/nrows_per_expert];
@@ -2155,6 +2172,16 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
             // tensor data is already written, add the padding
             zeros(fout, GGML_PAD(new_size, align) - new_size);
+
+            if (tm.fold_ts) {
+                // written later in place of the folded ".scale" (see fold_scale)
+                GGML_ASSERT(scale_exp.size() == (size_t) tensor->ne[2]);
+                auto & out = metadata[tm.fold_scale].scale_out;
+                out.resize(tensor->ne[2]);
+                for (size_t e = 0; e < out.size(); ++e) {
+                    out[e] = std::ldexp(1.0f, -scale_exp[e]);
+                }
+            }
 
             if (tm.add_scale) {
                 GGML_ASSERT(scale_exp.size() == (size_t) tensor->ne[2]);
