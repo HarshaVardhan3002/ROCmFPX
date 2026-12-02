@@ -125,7 +125,7 @@ llama_model_ergo::graph::graph(const llama_model & model, const llm_graph_params
             cb(Kcur, "Kcur", il);
 
             cur = build_attn(inp_attn,
-                    layer.wo, NULL,
+                    layer.wo, NULL, layer.wo_s,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
         }
 
