@@ -380,7 +380,7 @@ struct llama_layer {
     struct ggml_tensor * ffn_resid_scale  = nullptr;
 
     // ff shared expert output norm
-    struct ggml_tensor * ffn_post_norm_shexp = nullptr;
+    struct ggml_tensor * ffn_post_shexp_norm = nullptr;
 
     // norm preserving residual coefficients
     struct ggml_tensor * attn_resid_alpha = nullptr;
