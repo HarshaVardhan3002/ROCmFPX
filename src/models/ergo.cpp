@@ -22,7 +22,9 @@ void llama_model_ergo::load_arch_hparams(llama_model_loader & ml) {
     load_swa_pattern(ml, 4);
 
     // full attention layers are NoPE
-    hparams.rope_pattern = hparams.is_swa_impl;
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        hparams.rope_pattern[il] = hparams.is_swa(il) ? 1 : 0;
+    }
     hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
     hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
 }
@@ -75,10 +77,10 @@ void llama_model_ergo::load_arch_tensors(llama_model_loader &) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_ergo::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(params);
+    return std::make_unique<graph>(*this, params);
 }
 
-llama_model_ergo::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+llama_model_ergo::graph::graph(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
@@ -111,8 +113,14 @@ llama_model_ergo::graph::graph(const llm_graph_params & params) : llm_graph_cont
             cb(Qcur, "Qcur_normed", il);
             cb(Kcur, "Kcur_normed", il);
 
-            Qcur = build_rope(Qcur, inp_pos, il);
-            Kcur = build_rope(Kcur, inp_pos, il);
+            if (hparams.has_rope(il)) {
+                const float freq_base_l  = model.get_rope_freq_base (cparams, il);
+                const float freq_scale_l = model.get_rope_freq_scale(cparams, il);
+                Qcur = ggml_rope_ext(ctx0, Qcur, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,
+                        ext_factor, attn_factor, beta_fast, beta_slow);
+                Kcur = ggml_rope_ext(ctx0, Kcur, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,
+                        ext_factor, attn_factor, beta_fast, beta_slow);
+            }
             cb(Qcur, "Qcur", il);
             cb(Kcur, "Kcur", il);
 

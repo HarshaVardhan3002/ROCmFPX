@@ -375,6 +375,10 @@ struct llama_layer {
     struct ggml_tensor * ffn_pre_exp_norm  = nullptr;
     struct ggml_tensor * ffn_post_exp_norm = nullptr;
 
+    // ergo residual scales
+    struct ggml_tensor * attn_resid_scale = nullptr;
+    struct ggml_tensor * ffn_resid_scale  = nullptr;
+
     // ff shared expert output norm
     struct ggml_tensor * ffn_post_norm_shexp = nullptr;
 

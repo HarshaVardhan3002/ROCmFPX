@@ -822,6 +822,8 @@ class MODEL_TENSOR(IntEnum):
     FFN_PRE_EXP_NORM     = auto()
     FFN_POST_EXP_NORM    = auto()
     FFN_POST_NORM_SHEXP  = auto()
+    ATTN_RESID_SCALE     = auto() # ergo
+    FFN_RESID_SCALE      = auto() # ergo
     ATTN_Q_NORM          = auto()
     ATTN_K_NORM          = auto()
     LAYER_OUT_NORM       = auto()
@@ -1684,6 +1686,8 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.FFN_PRE_EXP_NORM:          "blk.{bid}.ffn_pre_exp_norm",
     MODEL_TENSOR.FFN_POST_EXP_NORM:         "blk.{bid}.ffn_post_exp_norm",
     MODEL_TENSOR.FFN_POST_NORM_SHEXP:       "blk.{bid}.ffn_post_norm_shexp",
+    MODEL_TENSOR.ATTN_RESID_SCALE:          "blk.{bid}.attn_resid_scale",
+    MODEL_TENSOR.FFN_RESID_SCALE:           "blk.{bid}.ffn_resid_scale",
     MODEL_TENSOR.LAYER_OUT_NORM:            "blk.{bid}.layer_output_norm",
     MODEL_TENSOR.LAYER_OUT_SCALE:           "blk.{bid}.layer_output_scale",
     MODEL_TENSOR.ATTN_VRES_LAMBDA:          "blk.{bid}.attn_vres_lambda",
