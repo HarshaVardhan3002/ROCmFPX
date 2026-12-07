@@ -8,6 +8,7 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cctype>
 #include <cfloat>
@@ -993,6 +994,19 @@ struct llm_tokenizer_ugm : llm_tokenizer {
             if (vocab.is_user_defined(id)) {
                 user_defined_token_matcher.insert(token_data.text.data(), token_data.text.size());
             }
+
+            // SentencePiece byte pieces <0xXX>, used for byte fallback
+            if (vocab.is_byte(id)) {
+                const std::string & t = token_data.text;
+                if (t.size() == 6 && t.compare(0, 3, "<0x") == 0 && t[5] == '>') {
+                    byte_tokens[std::stoi(t.substr(3, 2), nullptr, 16) & 0xFF] = id;
+                }
+            }
+        }
+
+        byte_fallback = true;
+        for (const llama_token t : byte_tokens) {
+            byte_fallback = byte_fallback && t != LLAMA_TOKEN_NULL;
         }
 
         unknown_token_score = min_score - unknown_token_score_penalty;
@@ -1014,6 +1028,15 @@ struct llm_tokenizer_ugm : llm_tokenizer {
 
     float unknown_token_score_penalty = 10.0;
     float unknown_token_score;
+
+    // SentencePiece byte_fallback: a vocab with all 256 <0xXX> pieces spells unknown text as bytes
+    // instead of <unk> (e.g. EKA-1). Vocabs without byte pieces (T5 and friends) keep <unk>.
+    bool byte_fallback = false;
+    std::array<llama_token, 256> byte_tokens = [] {
+        std::array<llama_token, 256> a;
+        a.fill(LLAMA_TOKEN_NULL);
+        return a;
+    }();
 
     struct naive_trie token_matcher;
 };
@@ -1117,16 +1140,24 @@ struct llm_tokenizer_ugm_session {
 
         // now backtrack from the end to gather token ids of the best tokenization
         // merge sequences of consecutive unknown tokens into single unknown tokens
+        // (with byte fallback, each unknown span is spelled as its UTF-8 bytes instead)
         bool is_prev_unknown = false;
-        for (struct best_tokenization & tokenization = tokenization_results[input_len]; ; tokenization = tokenization_results[tokenization.input_offset]) {
+        for (size_t end = input_len; ; ) {
+            const best_tokenization & tokenization = tokenization_results[end];
             bool is_unknown = tokenization.token_id == vocab.token_unk();
-            if (!(is_prev_unknown && is_unknown)) {
+            if (is_unknown && tokenizer.byte_fallback) {
+                // pushed in reverse, the whole output is reversed below
+                for (size_t i = end; i > tokenization.input_offset; --i) {
+                    output.push_back(tokenizer.byte_tokens[(uint8_t) normalized[i - 1]]);
+                }
+            } else if (!(is_prev_unknown && is_unknown)) {
                 output.push_back(tokenization.token_id);
             }
             if (tokenization.input_offset == 0) {
                 break;
             }
             is_prev_unknown = is_unknown;
+            end = tokenization.input_offset;
         }
 
         // reverse the output since we added tokens starting from the end of the input

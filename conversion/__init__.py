@@ -225,6 +225,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "ModernBertModel": "bert",
     "NanbeigeForCausalLM": "nanbeige",
     "NemotronForCausalLM": "nemotron",
+    "EkaV1ForCausalLM": "eka",
     "NemotronHForCausalLM": "nemotron",
     "NemotronHPuzzleForCausalLM": "nemotron",
     "NeoBERT": "bert",

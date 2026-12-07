@@ -28,7 +28,9 @@ struct llm_build_mamba_base : public llm_graph_context {
     virtual ~llm_build_mamba_base() = default;
 
     ggml_tensor * build_mamba_layer(llm_graph_input_rs * inp, ggml_tensor * cur, const llama_model & model, const llama_ubatch & ubatch, int il);
-    ggml_tensor * build_mamba2_layer(llm_graph_input_rs * inp, ggml_tensor * cur, const llama_model & model, const llama_ubatch & ubatch, int il) const;
+    // ssm_norm_eps > 0 overrides f_norm_rms_eps for the gated group norm (EKA-1 uses 1e-5 there)
+    ggml_tensor * build_mamba2_layer(llm_graph_input_rs * inp, ggml_tensor * cur, const llama_model & model, const llama_ubatch & ubatch, int il,
+                                     float ssm_norm_eps = 0.0f) const;
 
 };
 
@@ -1791,6 +1793,23 @@ struct llama_model_nemotron_h_moe : public llama_model_nemotron_h {
 
     struct graph_mtp : public llm_graph_context {
         graph_mtp(const llama_model & model, const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+
+// Soket EKA-1 (RASLNet): Mamba-2, latent-MoE and MLA attention layers
+struct llama_model_eka : public llama_model_base {
+    llama_model_eka(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llm_build_mamba_base {
+        graph(const llama_model & model, const llm_graph_params & params);
+        ggml_tensor * build_moe_layer(ggml_tensor * cur, const llama_model & model, int il);
+        ggml_tensor * build_mla_layer(ggml_tensor * cur, llm_graph_input_attn_k * inp_attn, ggml_tensor * inp_pos,
+            const llama_model & model, float kq_scale, int il);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

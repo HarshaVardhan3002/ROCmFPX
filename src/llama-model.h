@@ -370,6 +370,8 @@ struct llama_layer {
     // ff MoE latent proj
     struct ggml_tensor * ffn_latent_down = nullptr;
     struct ggml_tensor * ffn_latent_up   = nullptr;
+    struct ggml_tensor * ffn_latent_down_norm = nullptr; // eka-1
+    struct ggml_tensor * ffn_latent_up_norm   = nullptr; // eka-1
 
     // ff MoE norms around the experts, in latent space
     struct ggml_tensor * ffn_pre_exp_norm  = nullptr;

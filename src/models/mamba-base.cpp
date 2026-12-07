@@ -154,7 +154,8 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
                                                           ggml_tensor *        cur,
                                                           const llama_model &  model,
                                                           const llama_ubatch & ubatch,
-                                                          int                  il) const {
+                                                          int                  il,
+                                                          float                ssm_norm_eps) const {
     const auto * mctx_cur = inp->mctx;
 
     const auto kv_head  = mctx_cur->get_head();
@@ -290,7 +291,11 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
         // grouped RMS norm
         if (model.layers[il].ssm_norm) {
             y = ggml_reshape_4d(ctx0, y, d_inner / n_group, n_group, n_seq_tokens, n_seqs);
-            y = build_norm(y, model.layers[il].ssm_norm, NULL, LLM_NORM_RMS, il);
+            if (ssm_norm_eps > 0.0f) {
+                y = ggml_mul(ctx0, ggml_rms_norm(ctx0, y, ssm_norm_eps), model.layers[il].ssm_norm);
+            } else {
+                y = build_norm(y, model.layers[il].ssm_norm, NULL, LLM_NORM_RMS, il);
+            }
         }
 
         y = ggml_reshape_2d(ctx0, y, d_inner, n_seq_tokens * n_seqs);
