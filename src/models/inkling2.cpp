@@ -504,12 +504,32 @@ llama_model_inkling2::graph::graph(const llama_model & model, const llm_graph_pa
         // relative bias: bias[kv, t, h] = (r[t, h] . proj[:, d]) with d = dist(t, kv), zero outside [0, n_rel)
         ggml_tensor * rel = ggml_mul_mat(ctx0, layer.attn_rel_proj, Rcur);   // [n_rel, nh, n_tokens]
         rel = ggml_pad(ctx0, rel, 1, 0, 0, 0);                               // [n_rel + 1, nh, n_tokens]
-        rel = ggml_cont(ctx0, ggml_transpose(ctx0, rel));                    // [nh, n_rel + 1, n_tokens]
-        ggml_tensor * bias = ggml_get_rows(ctx0, rel, is_swa ? inp_ink->dist_swa : inp_ink->dist_base); // [nh, n_kv, n_tokens]
-        bias = ggml_cont(ctx0, ggml_permute(ctx0, bias, 2, 0, 1, 3));        // [n_kv, n_tokens, nh]
-        cb(bias, "rel_bias", il);
 
-        // attention with per-token sinks (dense, F32)
+        // Flash attention takes the bias as the table it is (chain_qsa's table[indices[key, query]],
+        // ggml_flash_attn_ext_add_indexed_bias), with the per-token sink folded in:
+        //   exp(s - t) / (1 + sum(exp(s - t))) == exp(s) / (exp(t) + sum(exp(s))),
+        // so a zero sink logit and table - t give the dense path's bits (to rounding). The dense
+        // path gathers the table instead, which is what costs 25.8 GiB a layer at 256K.
+        const ggml_tensor * kq_mask_g = is_swa ? inp_attn->get_kq_mask_swa() : inp_attn->get_kq_mask();
+        const bool use_fa = cparams.flash_attn && kq_mask_g->type == GGML_TYPE_F16 &&
+                            ggml_is_contiguous(kq_mask_g) && kq_mask_g->ne[2] == 1 && kq_mask_g->ne[3] == 1 &&
+                            (is_swa ? inp_ink->dist_swa : inp_ink->dist_base)->ne[0] == kq_mask_g->ne[0] &&
+                            !hparams.attn_soft_cap && hparams.f_max_alibi_bias == 0.0f;
+
+        ggml_tensor * bias  = nullptr;   // the dense path's [n_kv, n_tokens, nh]
+        ggml_tensor * table = nullptr;   // the flash path's [n_rel + 1, nh, n_tokens]
+        if (use_fa) {
+            table = ggml_sub(ctx0, rel, ggml_reshape_3d(ctx0, sinks, 1, nh, n_tokens));
+            table = ggml_cont(ctx0, table);                                  // [n_rel + 1, nh, n_tokens]
+            cb(table, "rel_bias", il);
+        } else {
+            rel = ggml_cont(ctx0, ggml_transpose(ctx0, rel));                // [nh, n_rel + 1, n_tokens]
+            bias = ggml_get_rows(ctx0, rel, is_swa ? inp_ink->dist_swa : inp_ink->dist_base); // [nh, n_kv, n_tokens]
+            bias = ggml_cont(ctx0, ggml_permute(ctx0, bias, 2, 0, 1, 3));    // [n_kv, n_tokens, nh]
+            cb(bias, "rel_bias", il);
+        }
+
+        // attention: flash attention with the bias table and a zero sink logit, or the dense path
         ggml_tensor * cur;
         {
             auto * k_rot = is_swa ? inp_attn->self_k_rot_swa : inp_attn->self_k_rot;
@@ -533,7 +553,7 @@ llama_model_inkling2::graph::graph(const llama_model & model, const llm_graph_pa
 
             ggml_tensor * kq_mask = is_swa ? inp_attn->get_kq_mask_swa() : inp_attn->get_kq_mask();
             GGML_ASSERT(kq_mask->ne[3] == 1 && "inkling2: multiple KV streams are not supported yet");
-            if (kq_mask->type != GGML_TYPE_F32) {
+            if (!use_fa && kq_mask->type != GGML_TYPE_F32) {
                 kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
             }
 
@@ -545,29 +565,58 @@ llama_model_inkling2::graph::graph(const llama_model & model, const llm_graph_pa
             k = ggml_permute(ctx0, k, 0, 2, 1, 3);                           // [hd, n_kv, nh_kv]
             v = ggml_permute(ctx0, v, 0, 2, 1, 3);
 
-            ggml_tensor * kq = ggml_mul_mat(ctx0, k, q);                     // [n_kv, n_tokens, nh]
-            ggml_prec_set_acc(kq, GGML_PREC_F32);
-            kq = ggml_scale(ctx0, kq, 1.0f/sqrtf((float) hd));
-            kq = ggml_add(ctx0, kq, bias);
-            kq = ggml_add(ctx0, kq, kq_mask);
+            if (use_fa) {
+                if (k->type == GGML_TYPE_F32) {
+                    k = ggml_cast(ctx0, k, GGML_TYPE_F16);
+                }
+                if (v_trans) {
+                    v = ggml_transpose(ctx0, v);
+                }
+                if (v->type == GGML_TYPE_F32) {
+                    v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+                }
 
-            // one extra logit per (token, head) with a zero value
-            ggml_tensor * s = ggml_cont(ctx0, ggml_transpose(ctx0, sinks)); // [n_tokens, nh]
-            s = ggml_reshape_3d(ctx0, s, 1, n_tokens, nh);
-            kq = ggml_concat(ctx0, kq, s, 0);                                // [n_kv + 1, n_tokens, nh]
-            kq = ggml_soft_max(ctx0, kq);
-            kq = ggml_cont(ctx0, ggml_view_3d(ctx0, kq, kq->ne[0] - 1, n_tokens, nh, kq->nb[1], kq->nb[2], 0));
-            cb(kq, "kq_soft_max", il);
+                // a zero sink logit: the per-token sinks are in the table above
+                ggml_tensor * zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, nh), 0.0f);
 
-            if (!v_trans) {
-                v = ggml_cont(ctx0, ggml_transpose(ctx0, v));
-            }
-            ggml_tensor * kqv = ggml_mul_mat(ctx0, v, kq);                   // [hd, n_tokens, nh]
-            cur = ggml_permute(ctx0, kqv, 0, 2, 1, 3);
-            cur = ggml_cont_2d(ctx0, cur, hd*nh, n_tokens);
+                ggml_tensor * fa = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, 1.0f/sqrtf((float) hd), 0.0f, 0.0f);
+                ggml_flash_attn_ext_add_sinks(fa, zero);
+                ggml_flash_attn_ext_add_indexed_bias(fa, table, is_swa ? inp_ink->dist_swa : inp_ink->dist_base);
+                ggml_prec_set_acc(fa, GGML_PREC_F32);
+                cb(fa, "fattn", il);
 
-            if (v_rot) {
-                cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
+                cur = ggml_reshape_2d(ctx0, fa, hd*nh, n_tokens);            // [hd * nh, n_tokens]
+
+                if (v_rot) {
+                    cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
+                }
+                cb(cur, "kqv_out", il);
+            } else {
+
+                ggml_tensor * kq = ggml_mul_mat(ctx0, k, q);                     // [n_kv, n_tokens, nh]
+                ggml_prec_set_acc(kq, GGML_PREC_F32);
+                kq = ggml_scale(ctx0, kq, 1.0f/sqrtf((float) hd));
+                kq = ggml_add(ctx0, kq, bias);
+                kq = ggml_add(ctx0, kq, kq_mask);
+
+                // one extra logit per (token, head) with a zero value
+                ggml_tensor * s = ggml_cont(ctx0, ggml_transpose(ctx0, sinks)); // [n_tokens, nh]
+                s = ggml_reshape_3d(ctx0, s, 1, n_tokens, nh);
+                kq = ggml_concat(ctx0, kq, s, 0);                                // [n_kv + 1, n_tokens, nh]
+                kq = ggml_soft_max(ctx0, kq);
+                kq = ggml_cont(ctx0, ggml_view_3d(ctx0, kq, kq->ne[0] - 1, n_tokens, nh, kq->nb[1], kq->nb[2], 0));
+                cb(kq, "kq_soft_max", il);
+
+                if (!v_trans) {
+                    v = ggml_cont(ctx0, ggml_transpose(ctx0, v));
+                }
+                ggml_tensor * kqv = ggml_mul_mat(ctx0, v, kq);                   // [hd, n_tokens, nh]
+                cur = ggml_permute(ctx0, kqv, 0, 2, 1, 3);
+                cur = ggml_cont_2d(ctx0, cur, hd*nh, n_tokens);
+
+                if (v_rot) {
+                    cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
+                }
             }
         }
         cb(cur, "kqv_out", il);
